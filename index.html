@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Premium Workspace Planner Cloud</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, onSnapshot, collection, updateDoc, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global Variables
+        window.profiles = [];
+        window.activeProfileIdx = 0;
+        window.dailyTasks = {};
+        window.dailyNotes = {};
+        window.isDarkMode = false;
+        window.viewMode = 'home';
+        window.currentDate = new Date();
+        window.selectedDate = new Date();
+        window.currentUser = null;
+        window.simulatedHour = -1;
+        window.isTypingNote = false; 
+
+        // ข้อมูลวันหยุดนักขัตฤกษ์ไทยปี 2026
+        window.thaiHolidays2026 = {
+            "Thu Jan 01 2026": "วันขึ้นปีใหม่",
+            "Tue Feb 24 2026": "วันมาฆบูชา",
+            "Mon Apr 06 2026": "วันจักรี",
+            "Mon Apr 13 2026": "วันสงกรานต์",
+            "Tue Apr 14 2026": "วันสงกรานต์",
+            "Wed Apr 15 2026": "วันสงกรานต์",
+            "Fri May 01 2026": "วันแรงงานแห่งชาติ",
+            "Mon May 04 2026": "วันฉัตรมงคล",
+            "Fri May 22 2026": "วันวิสาขบูชา",
+            "Mon Jul 06 2026": "วันอาสาฬหบูชา",
+            "Tue Jul 07 2026": "วันเข้าพรรษา",
+            "Tue Jul 28 2026": "วันเฉลิมพระชนมพรรษา ร.10",
+            "Wed Aug 12 2026": "วันแม่แห่งชาติ",
+            "Tue Oct 13 2026": "วันคล้ายวันสวรรคต ร.9",
+            "Fri Oct 23 2026": "วันปิยมหาราช",
+            "Sat Dec 05 2026": "วันพ่อแห่งชาติ",
+            "Thu Dec 10 2026": "วันรัฐธรรมนูญ",
+            "Thu Dec 31 2026": "วันสิ้นปี"
+        };
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyCxOsyzj713dcJMeaK2z_vvIyGH5ttnLN0",
+            authDomain: "calendar-82f3e.firebaseapp.com",
+            projectId: "calendar-82f3e",
+            storageBucket: "calendar-82f3e.firebasestorage.app",
+            messagingSenderId: "538529480760",
+            appId: "1:538529480760:web:baefc08bb2b332efd526cd",
+            measurementId: "G-ZCTFWDSQKM"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = "calendar-workspace-v1";
+
+        const getPrivatePath = (col) => collection(db, 'artifacts', appId, 'users', window.currentUser.uid, col);
+        const getPrivateDoc = (col, id) => doc(db, 'artifacts', appId, 'users', window.currentUser.uid, col, id);
+
+        async function initAuth() {
+            try { await signInAnonymously(auth); } catch (error) { console.error("Auth failed", error); }
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                window.currentUser = user;
+                initDataSync();
+            }
+        });
+
+        function initDataSync() {
+            if (!window.currentUser) return;
+            onSnapshot(getPrivateDoc('settings', 'app_state'), (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    window.profiles = data.profiles || [];
+                    window.activeProfileIdx = data.activeProfileIdx || 0;
+                    window.isDarkMode = data.isDarkMode || false;
+                    document.body.classList.toggle('dark-mode', window.isDarkMode);
+                    window.viewMode === 'workspace' ? renderAll() : renderHomeProfiles();
+                } else {
+                    setupDefaultProfile();
+                }
+            });
+            onSnapshot(getPrivatePath('tasks'), (snapshot) => {
+                snapshot.forEach(doc => { window.dailyTasks[doc.id] = doc.data(); });
+                if (!window.isAdjustingColor) renderAll();
+            });
+            onSnapshot(getPrivatePath('notes'), (snapshot) => {
+                snapshot.forEach(doc => { window.dailyNotes[doc.id] = doc.data(); });
+                renderNote(); 
+            });
+        }
+
+        async function setupDefaultProfile() {
+            const defaultProfiles = [{ 
+                id: 'p1', 
+                name: 'My Planner', 
+                themeColor: '#6366f1', 
+                taskTextColor: '#ffffff', 
+                noteTextColor: '#475569', 
+                noteFontSize: '18px',
+                banner: 'https://images.unsplash.com/photo-1497215728101-856f4ea42174?auto=format&fit=crop&w=1200&q=80', 
+                bannerPos: 50 
+            }];
+            await setDoc(getPrivateDoc('settings', 'app_state'), { profiles: defaultProfiles, activeProfileIdx: 0, isDarkMode: false });
+        }
+
+        window.saveAppState = async () => {
+            if (!window.currentUser) return;
+            await setDoc(getPrivateDoc('settings', 'app_state'), { profiles: window.profiles, activeProfileIdx: window.activeProfileIdx, isDarkMode: window.isDarkMode }, { merge: true });
+        };
+
+        window.saveTaskToCloud = async (key, data) => {
+            if (!window.currentUser) return;
+            await setDoc(getPrivateDoc('tasks', key), data, { merge: true });
+        };
+
+        window.saveNoteToCloud = async (key, data) => {
+            if (!window.currentUser) return;
+            await setDoc(getPrivateDoc('notes', key), data);
+        };
+
+        window.deleteProfileFromCloud = async () => {
+            if (window.profiles.length <= 1) return;
+            window.profiles.splice(window.activeProfileIdx, 1);
+            window.activeProfileIdx = 0;
+            window.viewMode = 'home';
+            await window.saveAppState();
+            showHome();
+            closeSettings();
+        };
+
+        initAuth();
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;600;700;800&family=Mitr:wght@300;400;600&family=JetBrains+Mono:wght@400;700&display=swap');
+        :root { --bg-main: #F1F5F9; --text-main: #1A1C21; --card-bg: rgba(255, 255, 255, 0.8); --card-border: rgba(255, 255, 255, 1); --nav-bg: rgba(255, 255, 255, 0.6); --theme-primary: #6366f1; --task-text: #ffffff; --note-text: #475569; --note-font-size: 18px; }
+        .dark-mode { --bg-main: #0F172A; --text-main: #F1F5F9; --card-bg: rgba(30, 41, 59, 0.7); --card-border: rgba(255, 255, 255, 0.05); --nav-bg: rgba(15, 23, 42, 0.8); --note-text: #cbd5e1; }
+        body { font-family: 'Plus Jakarta Sans', 'Mitr', sans-serif; background-color: var(--bg-main); color: var(--text-main); transition: all 0.4s ease; }
+        .glass-card { background-color: var(--card-bg); backdrop-filter: blur(16px); border: 1px solid var(--card-border); transition: all 0.4s ease; }
+        .profile-card:hover { transform: translateY(-8px); box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.1); }
+        .nav-glass { background-color: var(--nav-bg); backdrop-filter: blur(12px); border-bottom: 1px solid var(--card-border); }
+        .calendar-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 12px; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .animate-fade-in { animation: fadeIn 0.3s ease-out forwards; }
+        .custom-scrollbar-dark::-webkit-scrollbar { width: 4px; }
+        .custom-scrollbar-dark::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 10px; }
+        .preview-window { width: 100%; height: 120px; border-radius: 20px; overflow: hidden; background: #eee; }
+        .preview-window img { width: 100%; height: 100%; object-fit: cover; }
+        .holiday-dot { position: absolute; top: 8px; right: 8px; width: 8px; height: 8px; background: #ef4444; border-radius: 50%; box-shadow: 0 0 8px #ef4444; }
+        .holiday-info { position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); background: #ef4444; color: white; padding: 4px 10px; border-radius: 8px; font-size: 10px; font-weight: bold; white-space: nowrap; pointer-events: none; opacity: 0; transition: all 0.2s ease; margin-bottom: 8px; z-index: 50; }
+        .holiday-container:hover .holiday-info { opacity: 1; transform: translateX(-50%) translateY(-5px); }
+        .font-mono-code { font-family: 'JetBrains Mono', monospace; }
+        .dynamic-theme-bg { background-color: var(--theme-primary) !important; }
+        .dynamic-theme-text { color: var(--theme-primary) !important; }
+        .dynamic-theme-border { border-color: var(--theme-primary) !important; }
+        .dynamic-task-text { color: var(--task-text) !important; }
+        .dynamic-note-text { color: var(--note-text) !important; font-size: var(--note-font-size) !important; }
+        [contenteditable="true"] { cursor: text; position: relative; z-index: 50; outline: none; }
+        [contenteditable="true"]:empty:before { content: attr(placeholder); color: #94a3b8; font-style: normal; pointer-events: none; }
+        .color-circle-input { -webkit-appearance: none; -moz-appearance: none; appearance: none; width: 14px; height: 14px; background-color: transparent; border: none; cursor: pointer; border-radius: 50%; padding: 0; }
+        .color-circle-input::-webkit-color-swatch { border-radius: 50%; border: 1px solid rgba(255,255,255,0.2); padding: 0; }
+        .color-circle-input::-moz-color-swatch { border-radius: 50%; border: 1px solid rgba(255,255,255,0.2); padding: 0; }
+    </style>
+</head>
+<body>
+    <div id="app" class="min-h-screen flex flex-col">
+        <!-- Home View -->
+        <div id="home-view" class="fixed inset-0 z-[100] bg-[var(--bg-main)] overflow-y-auto py-20 px-8 flex flex-col items-center">
+            <div class="max-w-6xl w-full text-center mb-16 animate-fade-in">
+                <h1 class="text-6xl font-black tracking-tighter mb-4">Cloud Workspace</h1>
+                <p id="user-display" class="text-slate-500 font-bold uppercase tracking-[0.3em] text-xs">Connected to Cloud Sync</p>
+            </div>
+            <div id="profile-selection-grid" class="max-w-6xl w-full grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8 mb-12"></div>
+            <button onclick="requestNewProfileName()" class="flex items-center gap-3 px-8 py-4 bg-white dark:bg-slate-800 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-[32px] text-slate-500 hover:border-indigo-500 hover:text-indigo-500 transition-all font-bold">
+                <i data-lucide="plus-circle"></i> Create New Workspace
+            </button>
+        </div>
+
+        <!-- Workspace View -->
+        <div id="workspace-view" class="hidden flex flex-col min-h-screen">
+            <nav class="h-16 nav-glass flex items-end px-8 gap-1 z-30 pt-2 sticky top-0">
+                <button onclick="showHome()" class="mb-1 mr-4 p-2.5 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all"><i data-lucide="home" class="w-5 h-5"></i></button>
+                <div id="tabs-container" class="flex items-end gap-1 overflow-x-auto"></div>
+                <button onclick="requestNewProfileName()" class="mb-1 ml-2 p-2 bg-slate-500/10 hover:bg-slate-500/20 text-slate-500 rounded-lg transition-all"><i data-lucide="plus" class="w-4 h-4"></i></button>
+            </nav>
+
+            <main class="flex-1 overflow-y-auto">
+                <div class="relative h-72 overflow-hidden">
+                    <img id="profile-banner" src="" class="w-full h-full object-cover transition-all duration-700" alt="Banner">
+                    <div class="absolute inset-0 bg-gradient-to-b from-black/30 via-transparent to-[var(--bg-main)]"></div>
+                    <div class="absolute bottom-10 left-16 flex flex-col gap-1 animate-fade-in">
+                        <span id="workspace-tag" class="px-3 py-1 w-fit bg-white/20 backdrop-blur-md rounded-full text-[10px] font-black text-white uppercase tracking-widest border border-white/20 mb-2">Workspace</span>
+                        <div class="flex items-baseline gap-4 text-white">
+                            <h2 class="text-5xl font-black tracking-tighter drop-shadow-sm" id="date-en-display"></h2>
+                            <span class="text-3xl font-bold opacity-70 tracking-tight" id="date-th-display"></span>
+                        </div>
+                    </div>
+                    <div class="absolute top-10 right-16 flex gap-3">
+                        <button onclick="toggleDarkMode()" class="p-4 glass-card rounded-full transition-all shadow-xl text-slate-400 hover:text-amber-400"><i data-lucide="moon"></i></button>
+                        <button onclick="openSettings()" class="p-4 glass-card rounded-full transition-all shadow-xl text-slate-400 hover:text-slate-900 dark:hover:text-white"><i data-lucide="settings-2"></i></button>
+                    </div>
+                </div>
+
+                <div class="px-16 pb-20 -mt-8 grid grid-cols-1 xl:grid-cols-12 gap-8 relative z-10">
+                    <section class="xl:col-span-7 flex flex-col gap-8">
+                        <div class="glass-card rounded-[48px] p-10 shadow-sm">
+                            <div class="flex items-center justify-between mb-12">
+                                <button onclick="changeMonth(-1)" class="p-3 hover:bg-slate-500/10 rounded-2xl text-slate-400"><i data-lucide="chevron-left"></i></button>
+                                <div class="text-center"><h3 class="text-xl font-black tracking-tight" id="calendar-header"></h3><p class="text-[10px] font-bold text-slate-400 uppercase tracking-[0.2em]" id="calendar-year-header"></p></div>
+                                <button onclick="changeMonth(1)" class="p-3 hover:bg-slate-500/10 rounded-2xl text-slate-400"><i data-lucide="chevron-right"></i></button>
+                            </div>
+                            <div id="calendar-body" class="calendar-grid"></div>
+                        </div>
+                        <div class="glass-card rounded-[48px] p-10 shadow-sm flex flex-col">
+                            <div class="flex items-center justify-between mb-8">
+                                <h3 class="text-xl font-black tracking-tight">Journal & Notes</h3>
+                                <div class="flex items-center gap-3">
+                                    <div class="flex items-center gap-2 bg-slate-500/5 px-4 py-2 rounded-2xl">
+                                        <span class="text-[9px] font-black text-slate-400 uppercase tracking-widest">Size</span>
+                                        <select id="note-font-size-select" onchange="applyFontSize(this.value)" class="bg-transparent text-[11px] font-bold focus:outline-none dark:text-slate-300">
+                                            <option value="14px">S</option>
+                                            <option value="18px" selected>M</option>
+                                            <option value="24px">L</option>
+                                            <option value="32px">XL</option>
+                                        </select>
+                                    </div>
+                                    <div class="flex items-center gap-3 bg-slate-500/5 px-4 py-2 rounded-2xl">
+                                        <span class="text-[9px] font-black text-slate-400 uppercase tracking-widest">Color</span>
+                                        <input type="color" id="note-text-color-picker" oninput="applySelectionColor(this.value)" class="w-6 h-6 rounded-md overflow-hidden cursor-pointer border-none bg-transparent">
+                                    </div>
+                                </div>
+                            </div>
+                            <div id="daily-note-area" 
+                                 contenteditable="true" 
+                                 oninput="saveNote()" 
+                                 onfocus="window.isTypingNote = true"
+                                 onblur="window.isTypingNote = false"
+                                 placeholder="Write your thoughts or code for today..." 
+                                 class="w-full h-72 rounded-[32px] p-10 text-lg font-medium focus:outline-none bg-transparent overflow-y-auto custom-scrollbar-dark leading-relaxed font-mono-code dynamic-note-text"></div>
+                        </div>
+                    </section>
+
+                    <aside class="xl:col-span-5">
+                        <div class="bg-slate-900 dark:bg-black rounded-[56px] p-10 text-white shadow-2xl sticky top-20 h-[calc(100vh-120px)] flex flex-col border border-white/5 overflow-hidden">
+                            <div class="flex flex-col gap-4 mb-8">
+                                <div class="flex items-center justify-between px-2">
+                                    <h3 class="text-xl font-black tracking-tight">Timeline</h3>
+                                    <div id="current-hour-badge" class="px-4 py-2 bg-white/5 border border-white/10 rounded-2xl text-[10px] font-black uppercase tracking-widest cursor-pointer dynamic-theme-text" onclick="toggleSimPanel()">Live: --:--</div>
+                                </div>
+                            </div>
+
+                            <div id="sim-panel" class="hidden mb-6 p-6 bg-white/5 border border-white/10 rounded-[32px] animate-fade-in">
+                                <div class="flex justify-between items-center mb-4">
+                                    <span class="text-[10px] font-bold opacity-50 uppercase tracking-widest">Simulator</span>
+                                    <button onclick="resetTimeSim()" class="text-[9px] font-black px-2 py-1 rounded-lg dynamic-theme-bg">RESET</button>
+                                </div>
+                                <input type="range" min="0" max="23" value="0" id="time-sim-slider" oninput="simulateHour(this.value)" class="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-[var(--theme-primary)]">
+                                <div class="flex justify-between mt-2 text-[10px] font-bold text-slate-500"><span>00:00</span><span id="sim-hour-val">Hour: --</span><span>23:00</span></div>
+                            </div>
+
+                            <div id="timeline-list" class="flex-1 overflow-y-auto pr-4 space-y-2 custom-scrollbar-dark px-2"></div>
+                        </div>
+                    </aside>
+                </div>
+            </main>
+        </div>
+
+        <!-- Modals Section -->
+        <div id="settings-modal" class="hidden fixed inset-0 bg-slate-900/60 backdrop-blur-xl z-[200] flex items-center justify-center p-6">
+            <div class="bg-white dark:bg-slate-900 w-full max-w-xl rounded-[56px] p-12 shadow-2xl relative max-h-[90vh] overflow-y-auto custom-scrollbar-dark">
+                <div class="flex justify-between items-center mb-10 text-slate-900 dark:text-white"><h3 class="text-3xl font-black">Workspace Settings</h3><button onclick="closeSettings()"><i data-lucide="x"></i></button></div>
+                <div class="space-y-8">
+                    <div class="preview-window shadow-inner"><img id="edit-banner-preview" src=""></div>
+                    <div class="grid grid-cols-1 gap-6">
+                        <div>
+                            <label class="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-4">Workspace Name</label>
+                            <input type="text" id="edit-name" oninput="autoUpdateProfile('name', this.value)" class="w-full bg-slate-50 dark:bg-slate-800 rounded-[24px] px-6 py-4 text-sm font-bold dark:text-white mt-2" placeholder="Name">
+                        </div>
+                    </div>
+                    <div><label class="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-4">Banner Position (%)</label><input type="range" id="edit-banner-pos" min="0" max="100" value="50" oninput="autoUpdateProfile('bannerPos', this.value)" class="w-full h-2 bg-slate-200 dark:bg-slate-800 rounded-lg appearance-none cursor-pointer accent-[var(--theme-primary)] mt-3"></div>
+                    <div><label class="text-[10px] font-black text-slate-400 uppercase tracking-widest ml-4">Banner Image URL</label><input type="text" id="edit-banner" oninput="autoUpdateProfile('banner', this.value)" class="w-full bg-slate-50 dark:bg-slate-800 rounded-[24px] px-6 py-4 text-xs dark:text-white mt-2" placeholder="https://..."></div>
+                    
+                    <div class="p-6 bg-slate-50 dark:bg-slate-800/50 rounded-[28px] space-y-4">
+                        <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-2">Visual Customization</span>
+                        <div class="grid grid-cols-2 gap-4">
+                            <div class="flex flex-col gap-2">
+                                <label class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Theme Accent</label>
+                                <div class="flex items-center gap-2">
+                                    <input type="color" id="modal-theme-color" oninput="autoUpdateProfile('themeColor', this.value)" class="w-8 h-8 rounded-lg cursor-pointer">
+                                    <span class="text-[10px] font-mono opacity-50 uppercase" id="theme-hex-val">#6366f1</span>
+                                </div>
+                            </div>
+                            <div class="flex flex-col gap-2">
+                                <label class="text-[9px] font-black text-slate-500 uppercase tracking-widest">Default Task Text</label>
+                                <div class="flex items-center gap-2">
+                                    <input type="color" id="modal-task-color" oninput="autoUpdateProfile('taskTextColor', this.value)" class="w-8 h-8 rounded-lg cursor-pointer">
+                                    <span class="text-[10px] font-mono opacity-50 uppercase" id="task-hex-val">#ffffff</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="flex items-center justify-between p-6 bg-slate-50 dark:bg-slate-800/50 rounded-[28px]">
+                        <span class="text-[10px] font-black text-slate-400 uppercase tracking-widest">Storage Status</span>
+                        <div class="flex items-center gap-4">
+                            <span class="text-[10px] font-bold text-emerald-500 uppercase tracking-widest">Cloud Sync On</span>
+                            <button onclick="window.deleteProfileFromCloud()" class="px-4 py-2 bg-rose-500/10 text-rose-500 rounded-xl font-black text-[9px] uppercase tracking-widest">Delete</button>
+                        </div>
+                    </div>
+                    <button onclick="closeSettings()" class="w-full py-5 text-white rounded-[28px] font-black shadow-xl dynamic-theme-bg">Close & Save</button>
+                </div>
+            </div>
+        </div>
+
+        <div id="name-prompt-modal" class="hidden fixed inset-0 bg-slate-900/90 backdrop-blur-2xl z-[300] flex items-center justify-center p-6">
+            <div class="bg-white dark:bg-slate-900 w-full max-w-md rounded-[48px] p-10 shadow-2xl">
+                <h3 class="text-2xl font-black mb-2 dark:text-white">Workspace Name</h3>
+                <p class="text-slate-400 text-sm font-bold mb-8">Set a name for your personalized workspace.</p>
+                <input type="text" id="new-profile-name-input" class="w-full bg-slate-100 dark:bg-slate-800 rounded-[24px] px-8 py-5 text-lg font-bold dark:text-white mb-6 focus:outline-none border-2 border-transparent focus:border-indigo-500" placeholder="e.g. Creative Lab">
+                <div class="flex gap-4"><button onclick="closeNamePrompt()" class="flex-1 py-4 text-slate-500 font-bold">Cancel</button><button onclick="confirmNewProfile()" class="flex-[2] py-4 bg-indigo-600 text-white rounded-[24px] font-black">Create</button></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        function showHome() { window.viewMode = 'home'; document.getElementById('home-view').classList.remove('hidden'); document.getElementById('workspace-view').classList.add('hidden'); renderHomeProfiles(); }
+        function showWorkspace(idx) { window.viewMode = 'workspace'; window.activeProfileIdx = idx; document.getElementById('home-view').classList.add('hidden'); document.getElementById('workspace-view').classList.remove('hidden'); updateRootTheme(); renderAll(); }
+        
+        function updateRootTheme() {
+            const p = window.profiles[window.activeProfileIdx];
+            if (p) {
+                if (p.themeColor) {
+                    document.documentElement.style.setProperty('--theme-primary', p.themeColor);
+                    const themeHex = document.getElementById('theme-hex-val');
+                    if(themeHex) themeHex.innerText = p.themeColor;
+                    const modalThemePicker = document.getElementById('modal-theme-color');
+                    if(modalThemePicker) modalThemePicker.value = p.themeColor;
+                }
+                if (p.taskTextColor) {
+                    document.documentElement.style.setProperty('--task-text', p.taskTextColor);
+                    const taskHex = document.getElementById('task-hex-val');
+                    if(taskHex) taskHex.innerText = p.taskTextColor;
+                    const modalTaskPicker = document.getElementById('modal-task-color');
+                    if(modalTaskPicker) modalTaskPicker.value = p.taskTextColor;
+                }
+                if (p.noteTextColor) document.documentElement.style.setProperty('--note-text', p.noteTextColor);
+                if (p.noteFontSize) {
+                    document.documentElement.style.setProperty('--note-font-size', p.noteFontSize);
+                    const sizeSelect = document.getElementById('note-font-size-select');
+                    if (sizeSelect) sizeSelect.value = p.noteFontSize;
+                }
+                
+                const noteTextPicker = document.getElementById('note-text-color-picker');
+                if (noteTextPicker) noteTextPicker.value = p.noteTextColor || (window.isDarkMode ? '#cbd5e1' : '#475569');
+            }
+        }
+
+        function applyFontSize(size) {
+            const p = window.profiles[window.activeProfileIdx];
+            if (p) {
+                p.noteFontSize = size;
+                document.documentElement.style.setProperty('--note-font-size', size);
+                window.saveAppState();
+            }
+        }
+
+        function applySelectionColor(color) {
+            const selection = window.getSelection();
+            if (selection.rangeCount > 0 && selection.toString().length > 0) {
+                document.execCommand('styleWithCSS', false, true);
+                document.execCommand('foreColor', false, color);
+                saveNote();
+            }
+        }
+
+        function renderHomeProfiles() {
+            const grid = document.getElementById('profile-selection-grid');
+            if(!grid) return; grid.innerHTML = '';
+            window.profiles.forEach((p, idx) => {
+                const card = document.createElement('div'); card.className = "profile-card glass-card rounded-[40px] overflow-hidden cursor-pointer animate-fade-in"; card.onclick = () => showWorkspace(idx);
+                card.innerHTML = `<div class="h-32 bg-slate-200 overflow-hidden relative"><img src="${p.banner}" style="object-position: center ${p.bannerPos || 50}%" class="w-full h-full object-cover"><div class="absolute inset-0 bg-black/20"></div></div><div class="p-8 text-left"><h3 class="text-2xl font-black mb-1">${p.name}</h3><div class="flex items-center gap-2"><div class="w-2 h-2 rounded-full" style="background-color: ${p.themeColor}"></div><p class="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Active Workspace</p></div></div>`;
+                grid.appendChild(card);
+            });
+            lucide.createIcons();
+        }
+
+        function renderAll() {
+            if(!window.profiles[window.activeProfileIdx]) return;
+            updateRootTheme(); renderTabs(); renderProfileHeader(); renderCalendar(); renderTimeline(); 
+            renderNote(); updateTimelineBadge(); lucide.createIcons();
+        }
+
+        function renderTabs() {
+            const container = document.getElementById('tabs-container'); container.innerHTML = '';
+            window.profiles.forEach((p, idx) => {
+                const isActive = window.activeProfileIdx === idx;
+                const btn = document.createElement('button'); 
+                btn.className = `relative h-11 px-6 flex items-center gap-2.5 rounded-t-2xl transition-all text-xs font-black ${isActive ? 'bg-[var(--card-bg)] text-[var(--text-main)] shadow-sm' : 'text-slate-400 hover:text-slate-600'}`;
+                btn.onclick = () => { window.activeProfileIdx = idx; showWorkspace(idx); }; 
+                btn.innerHTML = `<div class="w-2 h-2 rounded-full" style="background-color: ${p.themeColor}"></div><span>${p.name}</span>`;
+                container.appendChild(btn);
+            });
+        }
+
+        function renderProfileHeader() {
+            const p = window.profiles[window.activeProfileIdx];
+            const img = document.getElementById('profile-banner'); img.src = p.banner; img.style.objectPosition = `center ${p.bannerPos || 50}%`;
+            const mNamesEN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+            const mNamesTH = ["มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"];
+            document.getElementById('date-en-display').innerText = mNamesEN[window.currentDate.getMonth()] + ' ' + window.currentDate.getFullYear();
+            document.getElementById('date-th-display').innerText = mNamesTH[window.currentDate.getMonth()] + ' ' + (window.currentDate.getFullYear() + 543);
+            document.getElementById('calendar-header').innerText = mNamesEN[window.currentDate.getMonth()];
+            document.getElementById('calendar-year-header').innerText = window.currentDate.getFullYear();
+        }
+
+        function renderCalendar() {
+            const container = document.getElementById('calendar-body'); container.innerHTML = '';
+            const p = window.profiles[window.activeProfileIdx];
+            const firstDay = new Date(window.currentDate.getFullYear(), window.currentDate.getMonth(), 1).getDay();
+            const daysInMonth = new Date(window.currentDate.getFullYear(), window.currentDate.getMonth() + 1, 0).getDate();
+            const activeHour = window.simulatedHour !== -1 ? window.simulatedHour : new Date().getHours();
+            
+            for (let i = 0; i < firstDay; i++) container.appendChild(document.createElement('div'));
+            
+            for (let day = 1; day <= daysInMonth; day++) {
+                const dObj = new Date(window.currentDate.getFullYear(), window.currentDate.getMonth(), day);
+                const dStr = dObj.toDateString();
+                const holiday = window.thaiHolidays2026[dStr];
+                
+                // ค้นหาข้อมูลล่าสุดตามลำดับ Timeline
+                let inheritedContent = '';
+                let inheritedColor = p.themeColor;
+                
+                // ลำดับการเช็ค: 1. ถ้าเป็นวันนี้ ให้เริ่มจากชั่วโมงปัจจุบัน 2. ถ้าเป็นวันอื่น ให้หาชั่วโมงสุดท้ายที่มีข้อมูล
+                let hourToCheck = (dStr === new Date().toDateString()) ? activeHour : 23;
+                for (let h = hourToCheck; h >= 0; h--) {
+                    const hKey = `${p.id}-${dStr}-${h.toString().padStart(2, '0')}:00`;
+                    const task = window.dailyTasks[hKey];
+                    if (task && task.content && task.content.trim() !== '') { 
+                        inheritedContent = task.content; 
+                        inheritedColor = task.color || p.themeColor;
+                        break; 
+                    }
+                }
+                
+                const btn = document.createElement('button');
+                const isSelected = window.selectedDate.toDateString() === dStr;
+                btn.className = `h-32 p-4 rounded-[32px] border-2 transition-all text-left relative holiday-container ${isSelected ? 'bg-[var(--bg-main)] dynamic-theme-border' : 'bg-white/5 border-transparent hover:bg-white/10'}`;
+                btn.onclick = () => { window.selectedDate = dObj; renderAll(); };
+                
+                let holidayHtml = holiday ? `<div class="holiday-dot"></div><div class="holiday-info">${holiday}</div>` : '';
+                
+                // ปรับให้แสดงสีตามสีที่ตั้งไว้ใน Timeline สำหรับงานนั้นๆ
+                const contentHtml = inheritedContent 
+                    ? `<div class="w-full mt-auto mb-1">
+                         <div class="text-[11px] font-[900] py-2 px-1 rounded-xl text-center truncate shadow-sm uppercase tracking-tight" 
+                              style="background-color: ${inheritedColor}; color: ${p.taskTextColor}">
+                            ${inheritedContent}
+                         </div>
+                       </div>` 
+                    : '';
+
+                btn.innerHTML = `
+                    ${holidayHtml}
+                    <div class="text-sm font-black mb-1 opacity-60 ${holiday ? 'text-rose-500 opacity-100' : ''}">${day}</div>
+                    <div class="flex-1 flex items-end">
+                        ${contentHtml}
+                    </div>
+                `;
+                container.appendChild(btn);
+            }
+        }
+
+        function updateTimelineBadge() {
+            const h = window.simulatedHour !== -1 ? window.simulatedHour : new Date().getHours();
+            const m = window.simulatedHour !== -1 ? "00" : new Date().getMinutes().toString().padStart(2,'0');
+            const badge = document.getElementById('current-hour-badge');
+            if(badge) badge.innerText = `${window.simulatedHour !== -1 ? 'SIM' : 'LIVE'}: ${h.toString().padStart(2,'0')}:${m}`;
+        }
+
+        function renderTimeline() {
+            const container = document.getElementById('timeline-list'); if(!container) return; container.innerHTML = '';
+            const p = window.profiles[window.activeProfileIdx];
+            const activeHour = window.simulatedHour !== -1 ? parseInt(window.simulatedHour) : new Date().getHours();
+            const isToday = window.selectedDate.toDateString() === new Date().toDateString();
+            const globalTaskColor = p.taskTextColor || '#ffffff';
+
+            for(let i=0; i<24; i++) {
+                const hStr = `${i.toString().padStart(2, '0')}:00`;
+                const key = `${p.id}-${window.selectedDate.toDateString()}-${hStr}`;
+                const task = window.dailyTasks[key] || { content: '', color: p.themeColor };
+                const currentTaskColor = task.color || p.themeColor;
+                const isActive = i === activeHour && isToday;
+                
+                const div = document.createElement('div');
+                div.className = `flex items-center gap-4 p-3 rounded-[24px] border transition-all ${isActive ? 'bg-white/5 dynamic-theme-border' : 'border-transparent'}`;
+                
+                div.innerHTML = `
+                    <div class="text-[10px] font-black w-10 text-right ${isActive ? 'dynamic-theme-text' : 'text-slate-500'}">${hStr}</div>
+                    <div class="flex-1 flex items-center gap-3">
+                        <input type="text" 
+                               value="${task.content.replace(/"/g, '&quot;')}" 
+                               onchange="updateTask(${i}, this.value, null)" 
+                               style="color: ${currentTaskColor}"
+                               class="flex-1 bg-transparent text-sm font-bold focus:outline-none font-mono-code placeholder-slate-700" 
+                               placeholder="...">
+                        
+                        <div class="flex items-center gap-2 bg-white/5 px-3 py-1.5 rounded-full border border-white/5">
+                            <input type="text" 
+                                   id="color-text-${i}"
+                                   value="${currentTaskColor}" 
+                                   onchange="updateTask(${i}, null, this.value)"
+                                   class="w-12 bg-transparent text-[8px] font-black uppercase tracking-tighter focus:outline-none text-slate-500">
+                            <input type="color" 
+                                   value="${currentTaskColor}" 
+                                   oninput="handleColorInput(${i}, this.value)"
+                                   onchange="handleColorChange(${i}, this.value)"
+                                   onmousedown="window.isAdjustingColor = true"
+                                   onmouseup="window.isAdjustingColor = false"
+                                   class="color-circle-input">
+                        </div>
+                    </div>
+                `;
+                container.appendChild(div);
+            }
+        }
+
+        window.handleColorInput = (hour, colorVal) => {
+            window.isAdjustingColor = true;
+            const p = window.profiles[window.activeProfileIdx];
+            const key = `${p.id}-${window.selectedDate.toDateString()}-${hour.toString().padStart(2, '0')}:00`;
+            if (!window.dailyTasks[key]) window.dailyTasks[key] = { content: '', color: colorVal };
+            window.dailyTasks[key].color = colorVal;
+            const textInput = document.querySelector(`input[onchange="updateTask(${hour}, this.value, null)"]`);
+            const hexDisplay = document.getElementById(`color-text-${hour}`);
+            if (textInput) textInput.style.color = colorVal;
+            if (hexDisplay) hexDisplay.value = colorVal;
+        };
+
+        window.handleColorChange = (hour, colorVal) => {
+            window.isAdjustingColor = false;
+            updateTask(hour, null, colorVal);
+        };
+
+        function updateTask(hour, val, colorVal) { 
+            const p = window.profiles[window.activeProfileIdx]; 
+            const key = `${p.id}-${window.selectedDate.toDateString()}-${hour.toString().padStart(2, '0')}:00`; 
+            const existing = window.dailyTasks[key] || { content: '', color: p.themeColor };
+            const newData = {
+                content: val !== null ? val : existing.content,
+                color: colorVal !== null ? colorVal : (existing.color || p.themeColor)
+            };
+            window.saveTaskToCloud(key, newData); 
+            window.dailyTasks[key] = newData;
+            if (!window.isAdjustingColor) renderAll();
+        }
+
+        window.toggleSimPanel = () => { document.getElementById('sim-panel').classList.toggle('hidden'); };
+        window.simulateHour = (val) => { window.simulatedHour = parseInt(val); document.getElementById('sim-hour-val').innerText = `Hour: ${val.padStart(2, '0')}:00`; renderAll(); };
+        window.resetTimeSim = () => { window.simulatedHour = -1; document.getElementById('sim-panel').classList.add('hidden'); renderAll(); };
+        
+        let saveNoteTimeout;
+        function saveNote() { 
+            window.isTypingNote = true;
+            clearTimeout(saveNoteTimeout);
+            saveNoteTimeout = setTimeout(() => {
+                const p = window.profiles[window.activeProfileIdx]; 
+                if(!p) return;
+                const key = `${p.id}-${window.selectedDate.toDateString()}-note`; 
+                const area = document.getElementById('daily-note-area');
+                if (area) {
+                    const content = area.innerHTML; 
+                    window.saveNoteToCloud(key, { content }); 
+                }
+            }, 800);
+        }
+        
+        function renderNote() { 
+            if (window.isTypingNote) return;
+            const p = window.profiles[window.activeProfileIdx]; 
+            if(!p) return; 
+            const key = `${p.id}-${window.selectedDate.toDateString()}-note`; 
+            const cloudContent = window.dailyNotes[key]?.content || '';
+            const area = document.getElementById('daily-note-area');
+            if (area && area.innerHTML !== cloudContent) area.innerHTML = cloudContent; 
+        }
+
+        function toggleDarkMode() { window.isDarkMode = !window.isDarkMode; document.body.classList.toggle('dark-mode', window.isDarkMode); updateRootTheme(); window.saveAppState(); }
+        function requestNewProfileName() { document.getElementById('new-profile-name-input').value = ''; document.getElementById('name-prompt-modal').classList.remove('hidden'); }
+        function closeNamePrompt() { document.getElementById('name-prompt-modal').classList.add('hidden'); }
+        function confirmNewProfile() { 
+            const name = document.getElementById('new-profile-name-input').value.trim(); if(!name) return;
+            const id = 'p' + Date.now(); window.profiles.push({ 
+                id, name, themeColor: '#6366f1', taskTextColor: '#ffffff', noteTextColor: '#475569', noteFontSize: '18px',
+                banner: 'https://images.unsplash.com/photo-1519681393784-d120267933ba?auto=format&fit=crop&w=1200&q=80', bannerPos: 50 
+            });
+            window.saveAppState(); closeNamePrompt(); showWorkspace(window.profiles.length - 1);
+        }
+        function openSettings() {
+            const p = window.profiles[window.activeProfileIdx]; 
+            document.getElementById('edit-name').value = p.name; 
+            document.getElementById('edit-banner').value = p.banner; 
+            document.getElementById('edit-banner-pos').value = p.bannerPos || 50; 
+            document.getElementById('edit-banner-preview').src = p.banner; 
+            document.getElementById('edit-banner-preview').style.objectPosition = `center ${p.bannerPos || 50}%`; 
+            document.getElementById('settings-modal').classList.remove('hidden');
+            updateRootTheme();
+        }
+        function closeSettings() { document.getElementById('settings-modal').classList.add('hidden'); }
+        function autoUpdateProfile(field, value) { 
+            const p = window.profiles[window.activeProfileIdx]; 
+            p[field] = value; 
+            if (field === 'bannerPos') { document.getElementById('edit-banner-preview').style.objectPosition = `center ${value}%`; document.getElementById('profile-banner').style.objectPosition = `center ${value}%`; } 
+            if (field === 'banner') document.getElementById('edit-banner-preview').src = value; 
+            updateRootTheme();
+            window.saveAppState(); renderAll(); 
+        }
+        function changeMonth(dir) { window.currentDate.setMonth(window.currentDate.getMonth() + dir); renderAll(); }
+        setInterval(updateTimelineBadge, 60000);
+    </script>
+</body>
+</html>
